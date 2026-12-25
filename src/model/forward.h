@@ -4,11 +4,13 @@
 // (PLE at layer 1, attention GR, GDN or QSA mixer, MLP GR, GPU-resident NVFP4 MoE),
 // final mixer + lm_head, and the MTP draft layer. Every launch goes to the caller's stream;
 // nothing allocates or synchronizes, so decode/verify bodies are CUDA-graph capturable.
+#include "core/model_dims.h"
 #include "core/tree_spec.h"
 #include "kernels/comm/p2p_comm.h"
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
+#include "kernels/ple/ple.h"
 #include "model/dflash_weights.h"
 #include "model/hccascade_weights.h"
 #include "model/loop4hc_weights.h"
@@ -68,6 +70,13 @@ struct StepIo {
     bool hccascade_active          = false;
     // Optional device-resident tree spec (Tree-MTP target verify or batched MTP beam step).
     const TreeSpecDev* tree        = nullptr;
+    // Device-resident PLE history {prev1, prev2} for CUDA-graph decode/verify (nullptr => use host).
+    const int32_t* ple_history_dev   = nullptr;
+    int32_t ple_prev1                = dims::kEosToken;
+    int32_t ple_prev2                = dims::kEosToken;
+    // BatchedDecode per-slot PLE histories [B] in device memory.
+    const int32_t* ple_batched_prev1 = nullptr;
+    const int32_t* ple_batched_prev2 = nullptr;
 };
 
 struct ForwardContext {
@@ -76,6 +85,7 @@ struct ForwardContext {
     Workspace* ws                        = nullptr;
     const uint8_t* ple_rows              = nullptr;  // device-visible staged FP8 n-gram rows
     float ple_weight_scale               = 1.0f;
+    kernels::PleDeviceTable ple_device_table{};      // non-null data => VRAM-resident PLE table
     bool dense_bf16                      = false;
     kernels::Fp8LinearPath fp8_path      = kernels::Fp8LinearPath::Auto;
     kernels::CublasLtContext* cublas     = nullptr;

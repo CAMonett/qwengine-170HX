@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -290,9 +291,82 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         }
         CUDA_CHECK(cudaSetDevice(devices_[0]));
 
-        const std::size_t ple_bytes =
-            std::size_t(options_.prefill_chunk) * dims::kPleHeads * dims::kPleRowBytes;
-        ple_buf_       = MappedHostBuffer(ple_bytes);
+        // Keep the 19.07 GiB PLE table directly in VRAM when free VRAM >= table + 2 GiB
+        // (eliminates host gather, page faults, and PCIe traffic after load). Override via
+        // QWENGINE_PLE_VRAM=0 (force host mmap) or QWENGINE_PLE_VRAM=1 (force VRAM).
+        int force_ple_vram = -1;
+        if (const char* env = std::getenv("QWENGINE_PLE_VRAM")) {
+            if (std::strcmp(env, "0") == 0) force_ple_vram = 0;
+            else if (std::strcmp(env, "1") == 0) force_ple_vram = 1;
+        }
+        std::size_t min_free_vram = std::numeric_limits<std::size_t>::max();
+        for (int r = 0; r < tp_size_; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+            std::size_t free_vram = 0, total_vram = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+            min_free_vram = std::min(min_free_vram, free_vram);
+        }
+        CUDA_CHECK(cudaSetDevice(devices_[0]));
+
+        const std::uint64_t ple_total_bytes = ple_store_->table_bytes();
+        const bool load_ple_vram =
+            (force_ple_vram == 1) ||
+            (force_ple_vram != 0 && min_free_vram >= ple_total_bytes + (2ULL << 30));
+
+        if (load_ple_vram) {
+            const auto t_ple         = std::chrono::steady_clock::now();
+            const std::size_t sbytes = ple_store_->shard_bytes();
+            PinnedHostBuffer stage[2] = {PinnedHostBuffer(sbytes), PinnedHostBuffer(sbytes)};
+            const io::PleParams& pp   = ple_store_->params();
+            for (int r = 0; r < tp_size_; ++r) {
+                CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+                ple_vram_[std::size_t(r)] =
+                    DeviceBuffer(static_cast<std::size_t>(ple_total_bytes));
+                cudaEvent_t copy_done[2] = {nullptr, nullptr};
+                CUDA_CHECK(cudaEventCreateWithFlags(&copy_done[0], cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&copy_done[1], cudaEventDisableTiming));
+                try {
+                    auto* dst_base = static_cast<std::uint8_t*>(ple_vram_[std::size_t(r)].p);
+                    for (int sh = 0; sh < io::kNgramShards; ++sh) {
+                        const int slot = sh & 1;
+                        if (sh >= 2) CUDA_CHECK(cudaEventSynchronize(copy_done[slot]));
+                        ple_store_->copy_shard(std::size_t(sh), stage[slot].data());
+                        CUDA_CHECK(cudaMemcpyAsync(dst_base + std::size_t(sh) * sbytes,
+                                                   stage[slot].data(), sbytes,
+                                                   cudaMemcpyHostToDevice,
+                                                   stream_[std::size_t(r)]));
+                        CUDA_CHECK(cudaEventRecord(copy_done[slot], stream_[std::size_t(r)]));
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream_[std::size_t(r)]));
+                } catch (...) {
+                    cudaEventDestroy(copy_done[0]);
+                    cudaEventDestroy(copy_done[1]);
+                    throw;
+                }
+                cudaEventDestroy(copy_done[0]);
+                cudaEventDestroy(copy_done[1]);
+
+                auto& dt        = ple_device_table_[std::size_t(r)];
+                dt.data         = static_cast<const std::uint8_t*>(ple_vram_[std::size_t(r)].p);
+                dt.eos          = pp.eos;
+                dt.weight_scale = pp.weight_scale;
+                std::copy_n(pp.multipliers, 3, dt.multipliers);
+                std::copy_n(pp.head_sizes, io::kNgramHeads, dt.head_sizes);
+                std::copy_n(pp.head_offsets, io::kNgramHeads, dt.head_offsets);
+            }
+            CUDA_CHECK(cudaSetDevice(devices_[0]));
+            ple_store_->release_host_mappings();
+
+            const double ple_secs =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ple).count();
+            spdlog::info("loaded PLE table into VRAM ({:.2f} GiB{} in {:.2f} s)",
+                         double(ple_total_bytes) / double(1ULL << 30),
+                         tp_size_ == 2 ? " per GPU" : "", ple_secs);
+        } else {
+            const std::size_t ple_bytes =
+                std::size_t(options_.prefill_chunk) * dims::kPleHeads * dims::kPleRowBytes;
+            ple_buf_ = MappedHostBuffer(ple_bytes);
+        }
         input_staging_ = std::make_unique<PinnedHostBuffer>(
             sizeof(int32_t) * (2 * std::size_t(options_.prefill_chunk) + 64));
     } catch (const std::exception& e) {
@@ -311,8 +385,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         ctx.weights          = &weights_[std::size_t(r)];
         ctx.state            = state_[std::size_t(r)].get();
         ctx.ws               = &workspace_[std::size_t(r)]->get();
-        ctx.ple_rows         = ple_staging_device();
+        ctx.ple_rows         = ple_in_vram() ? nullptr : ple_staging_device();
         ctx.ple_weight_scale = ple_store_->weight_scale();
+        ctx.ple_device_table = ple_device_table_[std::size_t(r)];
         ctx.dense_bf16       = options_.dense_bf16;
         ctx.fp8_path         = options_.fp8_path;
         ctx.cublas           = cublas_[std::size_t(r)].get();
@@ -604,8 +679,11 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     int32_t* pos = stage + T + 1;
     for (int32_t t = 0; t < T; ++t) pos[t] = p0 + t;
 
-    // Gather FP8 PLE rows from host RAM/mmap into host-mapped pinned staging before layer 1.
-    ple_store_->gather_tokens(tokens, T, history_[std::size_t(slot)], ple_staging_host());
+    const io::NgramHistory hist = history_[std::size_t(slot)];
+    if (!ple_in_vram()) {
+        // Gather FP8 PLE rows from host RAM/mmap into host-mapped pinned staging before layer 1.
+        ple_store_->gather_tokens(tokens, T, hist, ple_staging_host());
+    }
 
     std::array<StepIo, 2> io{};
     for (int r = 0; r < tp_size_; ++r) {
@@ -621,6 +699,8 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         io[std::size_t(r)].pass          = Pass::Prefill;
         io[std::size_t(r)].last_position = p0 + T - 1;
         io[std::size_t(r)].slot          = slot;
+        io[std::size_t(r)].ple_prev1     = hist.prev1;
+        io[std::size_t(r)].ple_prev2     = hist.prev2;
         if (paged_mode_) {
             io[std::size_t(r)].page_table.tables = state_[std::size_t(r)]->page_table_row(slot);
             io[std::size_t(r)].page_table.stride = state_[std::size_t(r)]->num_pages();
@@ -837,7 +917,8 @@ std::string ModelRuntime::summary() const {
       << "experts " << double(weights_[0].experts_vram_bytes()) / kGiB << " GiB, "
       << "state " << double(state_[0]->bytes()) / kGiB << " GiB, "
       << "workspace " << double(workspace_[0]->bytes()) / kGiB << " GiB, "
-      << "PLE mmap " << double(ple_store_->table_bytes()) / kGiB << " GiB, "
+      << (ple_in_vram() ? "PLE VRAM " : "PLE mmap ")
+      << double(ple_store_->table_bytes()) / kGiB << " GiB, "
       << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"

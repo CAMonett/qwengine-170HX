@@ -170,9 +170,26 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
 }
 
 PleStore::~PleStore() {
-    for (const auto& m : mappings_) {
-        if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
+    release_host_mappings();
+}
+
+void PleStore::copy_shard(std::size_t shard_idx, void* dst) const {
+    if (shard_idx >= shard_base_.size() || shard_base_[shard_idx] == nullptr) {
+        throw std::runtime_error("PleStore::copy_shard: shard unavailable (unmapped or out of range)");
     }
+    std::memcpy(dst, shard_base_[shard_idx], shard_bytes());
+}
+
+void PleStore::release_host_mappings() noexcept {
+    for (auto& m : mappings_) {
+        if (m.addr && m.addr != MAP_FAILED) {
+            ::munmap(m.addr, m.length);
+            m.addr   = nullptr;
+            m.length = 0;
+        }
+    }
+    mappings_.clear();
+    std::fill(shard_base_.begin(), shard_base_.end(), nullptr);
 }
 
 void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,

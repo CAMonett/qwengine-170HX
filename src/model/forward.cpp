@@ -167,7 +167,20 @@ void Forward::draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, 
 void Forward::ple(const StepIo& io, cudaStream_t s) {
     Workspace& ws       = *ctx_.ws;
     const PleWeights& w = ctx_.weights->ple();
-    k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
+    if (ctx_.ple_device_table.data != nullptr) {
+        if (io.pass == Pass::BatchedDecode) {
+            k::ple_gather_dequant_batched(ctx_.ple_device_table, io.tokens, io.T,
+                                          io.ple_batched_prev1, io.ple_batched_prev2, ws.E, s);
+        } else if (io.pass == Pass::Verify && io.tree != nullptr) {
+            k::ple_gather_dequant_tree(ctx_.ple_device_table, io.tokens, io.tree, io.T,
+                                       io.ple_history_dev, io.ple_prev1, io.ple_prev2, ws.E, s);
+        } else {
+            k::ple_gather_dequant(ctx_.ple_device_table, io.tokens, io.T, io.ple_history_dev,
+                                  io.ple_prev1, io.ple_prev2, ws.E, s);
+        }
+    } else {
+        k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
+    }
     const cudaStream_t aux = fork_aux(io, s);
     if (aux) {
         dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), aux);

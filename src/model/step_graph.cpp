@@ -439,6 +439,7 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
     io.loop_passes      = loop4hc_active ? 0 : 1;
     io.hccascade_active = rt_.has_hccascade() && loop4hc_active;
     io.tree            = (mtp_tree_ && T > 1) ? &in_dev_[0]->tree : nullptr;
+    io.ple_history_dev = in_dev_[0]->ple_history;
     fwd.embed(io, s);
     fwd.run_all_layers(io, s);
     fwd.final_mixer(rt_.weights(0).mixer(), ws.X, T, ws.mix, s);
@@ -606,6 +607,7 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
     io.loop_passes      = loop4hc_active ? 0 : 1;
     io.hccascade_active = rt_.has_hccascade() && loop4hc_active;
     io.tree            = (mtp_tree_ && T > 1) ? &in_dev_[1]->tree : nullptr;
+    io.ple_history_dev = in_dev_[1]->ple_history;
     fwd.embed(io, s);
     fwd.run_all_layers(io, s);
     fwd.final_mixer(rt_.weights(1).mixer(), ws.X, T, ws.mix, s);
@@ -708,6 +710,7 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
         io[std::size_t(r)].loop_passes      = loop4hc_active ? 0 : 1;
         io[std::size_t(r)].hccascade_active = rt_.has_hccascade() && loop4hc_active;
         io[std::size_t(r)].tree            = (mtp_tree_ && T > 1) ? &in_dev_[std::size_t(r)]->tree : nullptr;
+        io[std::size_t(r)].ple_history_dev = in_dev_[std::size_t(r)]->ple_history;
         rt_.forward(r).embed(io[std::size_t(r)], s);
     }
     run_all_layers_tp2(rt_.forward(0), rt_.forward(1), io[0], io[1], s0, s1, rt_.device(0),
@@ -930,8 +933,10 @@ void StepRunner::enqueue_batched_rank0(int32_t B, cudaStream_t s, bool loop4hc_a
     io.slot_ids         = batched_in_dev_[0]->slot_ids;
     io.page_table       = {rt_.paged_mode() ? st.page_table_base() : nullptr,
                            batched_in_dev_[0]->slot_ids, nullptr, st.num_pages()};
-    io.rope.rope_deltas = batched_in_dev_[0]->rope_deltas;
-    io.loop_passes      = loop4hc_active ? 0 : 1;
+    io.rope.rope_deltas  = batched_in_dev_[0]->rope_deltas;
+    io.ple_batched_prev1 = batched_in_dev_[0]->ple_prev1;
+    io.ple_batched_prev2 = batched_in_dev_[0]->ple_prev2;
+    io.loop_passes       = loop4hc_active ? 0 : 1;
     io.hccascade_active = rt_.has_hccascade() && loop4hc_active;
     fwd.embed(io, s);
     fwd.run_all_layers(io, s);
@@ -977,8 +982,10 @@ void StepRunner::enqueue_batched_rank1(int32_t B, cudaStream_t s, bool loop4hc_a
     io.slot_ids         = batched_in_dev_[1]->slot_ids;
     io.page_table       = {rt_.paged_mode() ? st.page_table_base() : nullptr,
                            batched_in_dev_[1]->slot_ids, nullptr, st.num_pages()};
-    io.rope.rope_deltas = batched_in_dev_[1]->rope_deltas;
-    io.loop_passes      = loop4hc_active ? 0 : 1;
+    io.rope.rope_deltas  = batched_in_dev_[1]->rope_deltas;
+    io.ple_batched_prev1 = batched_in_dev_[1]->ple_prev1;
+    io.ple_batched_prev2 = batched_in_dev_[1]->ple_prev2;
+    io.loop_passes       = loop4hc_active ? 0 : 1;
     io.hccascade_active = rt_.has_hccascade() && loop4hc_active;
     fwd.embed(io, s);
     fwd.run_all_layers(io, s);
@@ -1015,8 +1022,10 @@ void StepRunner::enqueue_batched_tp2_eager(int32_t B, bool loop4hc_active) {
         io[std::size_t(r)].page_table       = {rt_.paged_mode() ? st.page_table_base() : nullptr,
                                                batched_in_dev_[std::size_t(r)]->slot_ids, nullptr,
                                                st.num_pages()};
-        io[std::size_t(r)].rope.rope_deltas = batched_in_dev_[std::size_t(r)]->rope_deltas;
-        io[std::size_t(r)].loop_passes      = loop4hc_active ? 0 : 1;
+        io[std::size_t(r)].rope.rope_deltas  = batched_in_dev_[std::size_t(r)]->rope_deltas;
+        io[std::size_t(r)].ple_batched_prev1 = batched_in_dev_[std::size_t(r)]->ple_prev1;
+        io[std::size_t(r)].ple_batched_prev2 = batched_in_dev_[std::size_t(r)]->ple_prev2;
+        io[std::size_t(r)].loop_passes       = loop4hc_active ? 0 : 1;
         io[std::size_t(r)].hccascade_active = rt_.has_hccascade() && loop4hc_active;
         rt_.forward(r).embed(io[std::size_t(r)], s);
     }
@@ -1318,8 +1327,11 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
                            k <= last_mtp_count_[std::size_t(slot)] &&
                            std::equal(drafts.begin(), drafts.end(),
                                       last_mtp_[std::size_t(slot)].begin());
-    in_host_->slot       = slot;
-    in_host_->rope_delta = rt_.mrope_pos_delta(slot);
+    in_host_->slot           = slot;
+    in_host_->rope_delta     = rt_.mrope_pos_delta(slot);
+    const auto hist          = rt_.ngram_history(slot);
+    in_host_->ple_history[0] = hist.prev1;
+    in_host_->ple_history[1] = hist.prev2;
     if (mtp_tree_ && T > 1) {
         if (tree != nullptr && tree->active && tree->num_nodes == T) {
             in_host_->tree = *tree;
@@ -1359,13 +1371,15 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         }
     }
     const auto t0 = std::chrono::steady_clock::now();
-    // Gather T * 2048 B of FP8 PLE rows from mmap/RAM into host-mapped pinned memory before launch.
-    if (mtp_tree_ && T > 1 && in_host_->tree.active) {
-        rt_.ple_store().gather_tree_tokens(in_host_->tokens, in_host_->tree.parent, T,
-                                           rt_.ngram_history(slot), rt_.ple_staging_host());
-    } else {
-        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(slot),
-                                      rt_.ple_staging_host());
+    if (!rt_.ple_in_vram()) {
+        // Gather T * 2048 B of FP8 PLE rows from mmap/RAM into host-mapped pinned memory before launch.
+        if (mtp_tree_ && T > 1 && in_host_->tree.active) {
+            rt_.ple_store().gather_tree_tokens(in_host_->tokens, in_host_->tree.parent, T,
+                                               rt_.ngram_history(slot), rt_.ple_staging_host());
+        } else {
+            rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(slot),
+                                          rt_.ple_staging_host());
+        }
     }
     if (dflash_) {
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
@@ -1430,6 +1444,9 @@ BatchedStepResult StepRunner::step_batched(std::span<const BatchedSlotInput> bat
         batched_in_host_->positions[b]   = pos;
         batched_in_host_->slot_ids[b]    = slot;
         batched_in_host_->rope_deltas[b] = rt_.mrope_pos_delta(slot);
+        const auto hist                  = rt_.ngram_history(slot);
+        batched_in_host_->ple_prev1[b]   = hist.prev1;
+        batched_in_host_->ple_prev2[b]   = hist.prev2;
     }
 
     const bool tp2 = rt_.tp_size() == 2;
@@ -1461,12 +1478,14 @@ BatchedStepResult StepRunner::step_batched(std::span<const BatchedSlotInput> bat
 
     const auto t0 = std::chrono::steady_clock::now();
     // Gather per-slot FP8 PLE rows using each slot's independent n-gram history.
-    constexpr std::size_t kPleTokBytes = std::size_t(dims::kPleHeads) * dims::kPleRowBytes;
-    for (int32_t b = 0; b < B; ++b) {
-        const int32_t tok  = batch[std::size_t(b)].token;
-        const int32_t slot = batch[std::size_t(b)].slot;
-        rt_.ple_store().gather_tokens(&tok, 1, rt_.ngram_history(slot),
-                                      rt_.ple_staging_host() + std::size_t(b) * kPleTokBytes);
+    if (!rt_.ple_in_vram()) {
+        constexpr std::size_t kPleTokBytes = std::size_t(dims::kPleHeads) * dims::kPleRowBytes;
+        for (int32_t b = 0; b < B; ++b) {
+            const int32_t tok  = batch[std::size_t(b)].token;
+            const int32_t slot = batch[std::size_t(b)].slot;
+            rt_.ple_store().gather_tokens(&tok, 1, rt_.ngram_history(slot),
+                                          rt_.ple_staging_host() + std::size_t(b) * kPleTokBytes);
+        }
     }
 
     if (use_graphs_) {

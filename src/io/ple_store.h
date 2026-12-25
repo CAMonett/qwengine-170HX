@@ -69,7 +69,16 @@ public:
     [[nodiscard]] std::uint64_t table_bytes() const noexcept {
         return params_.total_rows * kNgramRowBytes;
     }
+    [[nodiscard]] std::size_t shard_bytes() const noexcept {
+        return static_cast<std::size_t>(params_.shard_rows) * kNgramRowBytes;
+    }
     [[nodiscard]] std::uint64_t lookups() const noexcept { return lookups_; }
+
+    // Copies one contiguous shard (shard_bytes() bytes) from its mmap'd backing file into `dst`.
+    void copy_shard(std::size_t shard_idx, void* dst) const;
+
+    // Unmaps all host safetensors shard mappings after the PLE table has been uploaded to VRAM.
+    void release_host_mappings() noexcept;
 
     // Gathers raw FP8 E4M3 rows [T][16][128] into `staging` (T * 2048 bytes, 16-byte aligned).
     void gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,

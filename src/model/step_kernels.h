@@ -30,7 +30,7 @@ struct alignas(16) StepInDev {
   int32_t draft_kind;                 // 1: drafts are the previous step's MTP/DFlash2 drafts d1..dk
   int32_t slot;                       // sequence slot index (0..max_parallel-1)
   int32_t rope_delta;                 // M-RoPE scalar position delta for multimodal sequences
-  int32_t _pad[2];
+  int32_t ple_history[2];             // {prev1, prev2} for device-side VRAM PLE gather
   TreeSpecDev tree;                   // Tree-MTP topology (tree.active == 0 => linear fast path)
 };
 static_assert(sizeof(StepInDev) % 16 == 0, "StepInDev must be 16-byte aligned");
@@ -41,6 +41,8 @@ struct alignas(16) BatchedStepInDev {
   int32_t positions[kStepMaxParallel];   // [B]
   int32_t slot_ids[kStepMaxParallel];    // [B]
   int32_t rope_deltas[kStepMaxParallel]; // [B] M-RoPE scalar position delta per slot
+  int32_t ple_prev1[kStepMaxParallel];   // [B] per-slot PLE history prev1 for VRAM PLE
+  int32_t ple_prev2[kStepMaxParallel];   // [B] per-slot PLE history prev2 for VRAM PLE
 };
 static_assert(sizeof(BatchedStepInDev) % 16 == 0, "BatchedStepInDev must be 16-byte aligned");
 

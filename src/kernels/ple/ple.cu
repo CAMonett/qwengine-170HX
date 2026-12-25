@@ -59,6 +59,129 @@ __launch_bounds__(kDequantThreads) __global__
         *reinterpret_cast<const uint4*>(out);
 }
 
+// Exact wraparound unsigned multiply + Euclidean modulo matching io::ngram_row_ids / ngram_row_ids_tree.
+__device__ __forceinline__ std::uint64_t ple_mul_wrap(std::int32_t tok, std::int64_t m) noexcept {
+    return static_cast<std::uint64_t>(static_cast<std::int64_t>(tok)) *
+           static_cast<std::uint64_t>(m);
+}
+
+__device__ __forceinline__ std::int64_t ple_emod(std::int64_t v, std::int64_t d) noexcept {
+    const std::int64_t r = v % d;
+    return r < 0 ? r + d : r;
+}
+
+__device__ __forceinline__ void ple_load_dequant_store(const PleDeviceTable& table, std::int32_t x0,
+                                                       std::int32_t h1, std::int32_t h2, int t,
+                                                       int tid, __nv_bfloat16* __restrict__ E) {
+    const int head = tid >> 4;  // 0..15
+    const int sub  = tid & 15;  // 0..15 (8 bytes per thread -> 128 B row)
+
+    const std::int64_t mixed2 = static_cast<std::int64_t>(
+        ple_mul_wrap(x0, table.multipliers[0]) ^ ple_mul_wrap(h1, table.multipliers[1]));
+    const std::int64_t mixed =
+        (head < 8)
+            ? mixed2
+            : static_cast<std::int64_t>(static_cast<std::uint64_t>(mixed2) ^
+                                        ple_mul_wrap(h2, table.multipliers[2]));
+    const std::uint64_t row = static_cast<std::uint64_t>(
+        ple_emod(mixed, table.head_sizes[head]) + table.head_offsets[head]);
+
+    const std::uint8_t* src =
+        table.data + row * static_cast<std::uint64_t>(dims::kPleRowBytes) + sub * 8;
+    const uint2 q = *reinterpret_cast<const uint2*>(src);
+
+    const float scale            = table.weight_scale;
+    const std::uint32_t words[2] = {q.x, q.y};
+    __align__(16) __nv_bfloat16 out[8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float2 a = fp8_e4m3x2_to_float2(static_cast<std::uint16_t>(words[i] & 0xffffu));
+        const float2 b = fp8_e4m3x2_to_float2(static_cast<std::uint16_t>(words[i] >> 16));
+        out[4 * i + 0] = __float2bfloat16_rn(a.x * scale);
+        out[4 * i + 1] = __float2bfloat16_rn(a.y * scale);
+        out[4 * i + 2] = __float2bfloat16_rn(b.x * scale);
+        out[4 * i + 3] = __float2bfloat16_rn(b.y * scale);
+    }
+    *reinterpret_cast<uint4*>(E + static_cast<std::int64_t>(t) * kHidden + tid * 8) =
+        *reinterpret_cast<const uint4*>(out);
+}
+
+// One CTA per token: 256 threads = 16 heads x 16 threads/head (each thread loads 8 FP8 bytes =
+// 128 B coalesced per half-warp directly from VRAM-resident PLE table and writes 8 BF16 outputs).
+__launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_kernel(
+    PleDeviceTable table, const std::int32_t* __restrict__ tokens,
+    const std::int32_t* __restrict__ history_dev, std::int32_t prev1_host, std::int32_t prev2_host,
+    __nv_bfloat16* __restrict__ E) {
+    pdl_wait();
+    pdl_trigger();
+    tokens = pdl_coherent(tokens);
+    if (history_dev != nullptr) { history_dev = pdl_coherent(history_dev); }
+
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const std::int32_t p1     = history_dev != nullptr ? history_dev[0] : prev1_host;
+    const std::int32_t p2     = history_dev != nullptr ? history_dev[1] : prev2_host;
+    const std::int32_t x0     = tokens[t];
+    const std::int32_t h1     = (t == 0) ? p1 : tokens[t - 1];
+    const std::int32_t h2_raw = (t == 0) ? p2 : (t == 1 ? p1 : tokens[t - 2]);
+    const std::int32_t h2     = (h1 == table.eos) ? table.eos : h2_raw;
+
+    ple_load_dequant_store(table, x0, h1, h2, t, tid, E);
+}
+
+__launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_tree_fp8_kernel(
+    PleDeviceTable table, const std::int32_t* __restrict__ tokens,
+    const TreeSpecDev* __restrict__ tree, const std::int32_t* __restrict__ history_dev,
+    std::int32_t prev1_host, std::int32_t prev2_host, __nv_bfloat16* __restrict__ E) {
+    pdl_wait();
+    pdl_trigger();
+    tokens = pdl_coherent(tokens);
+    tree   = pdl_coherent(tree);
+    if (history_dev != nullptr) { history_dev = pdl_coherent(history_dev); }
+
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const std::int32_t p1 = history_dev != nullptr ? history_dev[0] : prev1_host;
+    const std::int32_t p2 = history_dev != nullptr ? history_dev[1] : prev2_host;
+    const std::int32_t x0 = tokens[t];
+    std::int32_t h1;
+    std::int32_t h2_raw;
+    if (tree->active) {
+        const int par1 = static_cast<int>(tree->parent[t]);
+        const int par2 = (par1 >= 0) ? static_cast<int>(tree->parent[par1]) : -1;
+        h1             = (par1 >= 0) ? tokens[par1] : p1;
+        h2_raw         = (par2 >= 0) ? tokens[par2] : ((par1 >= 0) ? p1 : p2);
+    } else {
+        h1     = (t == 0) ? p1 : tokens[t - 1];
+        h2_raw = (t == 0) ? p2 : (t == 1 ? p1 : tokens[t - 2]);
+    }
+    const std::int32_t h2 = (h1 == table.eos) ? table.eos : h2_raw;
+
+    ple_load_dequant_store(table, x0, h1, h2, t, tid, E);
+}
+
+__launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_batched_fp8_kernel(
+    PleDeviceTable table, const std::int32_t* __restrict__ tokens,
+    const std::int32_t* __restrict__ prev1_dev, const std::int32_t* __restrict__ prev2_dev,
+    __nv_bfloat16* __restrict__ E) {
+    pdl_wait();
+    pdl_trigger();
+    tokens    = pdl_coherent(tokens);
+    prev1_dev = pdl_coherent(prev1_dev);
+    prev2_dev = pdl_coherent(prev2_dev);
+
+    const int b   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const std::int32_t x0 = tokens[b];
+    const std::int32_t h1 = prev1_dev[b];
+    const std::int32_t h2 = (h1 == table.eos) ? table.eos : prev2_dev[b];
+
+    ple_load_dequant_store(table, x0, h1, h2, b, tid, E);
+}
+
 // ---------------------------------------------------------------- ple_mix
 
 inline constexpr int kMixThreads   = 256;
@@ -378,6 +501,70 @@ void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, _
     }
     CUDA_CHECK(pdl_launch(ple_dequant_fp8_kernel, dim3(static_cast<unsigned int>(T)),
                           dim3(kDequantThreads), 0, stream, rows, weight_scale, E));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens, std::int32_t T,
+                        const std::int32_t* history_dev, std::int32_t prev1_host,
+                        std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream) {
+    if (T == 0) { return; }
+    if (T < 0) { throw std::invalid_argument("ple_gather_dequant: negative T"); }
+    if (table.data == nullptr || tokens == nullptr || E == nullptr) {
+        throw std::invalid_argument("ple_gather_dequant: null table, tokens, or E");
+    }
+    if (reinterpret_cast<std::uintptr_t>(table.data) % 16 != 0 ||
+        reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
+        throw std::invalid_argument("ple_gather_dequant: table.data and E must be 16-byte aligned");
+    }
+    CUDA_CHECK(pdl_launch(ple_gather_dequant_fp8_kernel, dim3(static_cast<unsigned int>(T)),
+                          dim3(kDequantThreads), 0, stream, table, tokens, history_dev, prev1_host,
+                          prev2_host, E));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_gather_dequant_tree(const PleDeviceTable& table, const std::int32_t* tokens,
+                             const TreeSpecDev* tree, std::int32_t T,
+                             const std::int32_t* history_dev, std::int32_t prev1_host,
+                             std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream) {
+    if (T == 0) { return; }
+    if (T < 0 || T > kTreeMaxNodes) {
+        throw std::invalid_argument("ple_gather_dequant_tree: T must be in [0, kTreeMaxNodes]");
+    }
+    if (table.data == nullptr || tokens == nullptr || tree == nullptr || E == nullptr) {
+        throw std::invalid_argument("ple_gather_dequant_tree: null table, tokens, tree, or E");
+    }
+    if (reinterpret_cast<std::uintptr_t>(table.data) % 16 != 0 ||
+        reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
+        throw std::invalid_argument(
+            "ple_gather_dequant_tree: table.data and E must be 16-byte aligned");
+    }
+    CUDA_CHECK(pdl_launch(ple_gather_dequant_tree_fp8_kernel, dim3(static_cast<unsigned int>(T)),
+                          dim3(kDequantThreads), 0, stream, table, tokens, tree, history_dev,
+                          prev1_host, prev2_host, E));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_gather_dequant_batched(const PleDeviceTable& table, const std::int32_t* tokens,
+                                std::int32_t B, const std::int32_t* prev1_dev,
+                                const std::int32_t* prev2_dev, __nv_bfloat16* E,
+                                cudaStream_t stream) {
+    if (B == 0) { return; }
+    if (B < 0 || B > dims::kMaxStepTokens) {
+        throw std::invalid_argument(
+            "ple_gather_dequant_batched: B must be in [0, kMaxStepTokens]");
+    }
+    if (table.data == nullptr || tokens == nullptr || prev1_dev == nullptr ||
+        prev2_dev == nullptr || E == nullptr) {
+        throw std::invalid_argument("ple_gather_dequant_batched: null argument");
+    }
+    if (reinterpret_cast<std::uintptr_t>(table.data) % 16 != 0 ||
+        reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
+        throw std::invalid_argument(
+            "ple_gather_dequant_batched: table.data and E must be 16-byte aligned");
+    }
+    CUDA_CHECK(pdl_launch(ple_gather_dequant_batched_fp8_kernel, dim3(static_cast<unsigned int>(B)),
+                          dim3(kDequantThreads), 0, stream, table, tokens, prev1_dev, prev2_dev,
+                          E));
     CUDA_CHECK(cudaGetLastError());
 }
 

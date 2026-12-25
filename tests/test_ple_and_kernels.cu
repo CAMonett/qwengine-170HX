@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "core/safetensors.h"
+#include "core/tree_spec.h"
 #include "io/ple_store.h"
 #include <filesystem>
 #include <fstream>
@@ -15,7 +16,9 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <iostream>
 #include <random>
@@ -129,6 +132,165 @@ void test_ple_dequant() {
     }
     std::cout << "  ple_dequant max_abs_err=" << max_err << "\n";
     require(max_err < 1e-6, "ple_dequant mismatch");
+}
+
+void test_ple_gather_dequant_device() {
+    io::PleParams p{};
+    // Include a large multiplier that exercises 64-bit unsigned wraparound and negative signed
+    // remainders, verifying bit-exact parity with io::ngram_row_ids / ngram_row_ids_tree.
+    p.multipliers[0] = 6364136223846793005LL;
+    p.multipliers[1] = -7046029254386353131LL;
+    p.multipliers[2] = 3000017LL;
+    p.eos            = 248046;
+    p.weight_scale   = 0.005126953125f;
+    int64_t off      = 0;
+    for (int h = 0; h < io::kNgramHeads; ++h) {
+        p.head_sizes[h]   = 101 + h * 7;
+        p.head_offsets[h] = off;
+        off += p.head_sizes[h];
+    }
+    p.total_rows = uint64_t(off);
+
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<int> exp_dist(1, 13);
+    std::uniform_int_distribution<int> man_dist(0, 7);
+    std::uniform_int_distribution<int> sgn_dist(0, 1);
+
+    std::vector<uint8_t> h_table(std::size_t(p.total_rows) * io::kNgramRowBytes);
+    for (auto& b : h_table) b = uint8_t((sgn_dist(rng) << 7) | (exp_dist(rng) << 3) | man_dist(rng));
+
+    const std::vector<int32_t> h_toks = {17, 42, p.eos, 99, 1234, 5678, 7};
+    const int T                       = int(h_toks.size());
+    const io::NgramHistory hist{55, 88};
+
+    auto gather_ref = [&](const std::vector<uint64_t>& ids, int n_toks) {
+        std::vector<uint8_t> h_gathered(std::size_t(n_toks) * dims::kHidden);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            std::memcpy(h_gathered.data() + i * io::kNgramRowBytes,
+                        h_table.data() + ids[i] * io::kNgramRowBytes, io::kNgramRowBytes);
+        }
+        DeviceBuffer d_gathered(h_gathered.size());
+        DeviceBuffer d_E_ref(std::size_t(n_toks) * dims::kHidden * sizeof(__nv_bfloat16));
+        CUDA_CHECK(cudaMemcpy(d_gathered.p, h_gathered.data(), h_gathered.size(),
+                              cudaMemcpyHostToDevice));
+        ple_dequant(static_cast<const uint8_t*>(d_gathered.p), n_toks, p.weight_scale,
+                    static_cast<__nv_bfloat16*>(d_E_ref.p), nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> bits(std::size_t(n_toks) * dims::kHidden);
+        CUDA_CHECK(cudaMemcpy(bits.data(), d_E_ref.p, d_E_ref.bytes, cudaMemcpyDeviceToHost));
+        return bits;
+    };
+
+    DeviceBuffer d_table(h_table.size());
+    DeviceBuffer d_toks(h_toks.size() * sizeof(int32_t));
+    DeviceBuffer d_hist(2 * sizeof(int32_t));
+    const int32_t h_hist[2] = {hist.prev1, hist.prev2};
+    CUDA_CHECK(cudaMemcpy(d_table.p, h_table.data(), h_table.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_toks.p, h_toks.data(), d_toks.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_hist.p, h_hist, sizeof(h_hist), cudaMemcpyHostToDevice));
+
+    PleDeviceTable dt{};
+    dt.data         = static_cast<const uint8_t*>(d_table.p);
+    dt.eos          = p.eos;
+    dt.weight_scale = p.weight_scale;
+    std::copy_n(p.multipliers, 3, dt.multipliers);
+    std::copy_n(p.head_sizes, io::kNgramHeads, dt.head_sizes);
+    std::copy_n(p.head_offsets, io::kNgramHeads, dt.head_offsets);
+
+    // 1) Linear ple_gather_dequant (host history + device history).
+    {
+        std::vector<uint64_t> ids(std::size_t(T) * io::kNgramHeads);
+        io::ngram_row_ids(p, h_toks.data(), T, hist, ids.data());
+        const auto ref_bits = gather_ref(ids, T);
+
+        DeviceBuffer d_E_host(std::size_t(T) * dims::kHidden * sizeof(__nv_bfloat16));
+        DeviceBuffer d_E_dev(std::size_t(T) * dims::kHidden * sizeof(__nv_bfloat16));
+        ple_gather_dequant(dt, static_cast<const int32_t*>(d_toks.p), T, nullptr, hist.prev1,
+                           hist.prev2, static_cast<__nv_bfloat16*>(d_E_host.p), nullptr);
+        ple_gather_dequant(dt, static_cast<const int32_t*>(d_toks.p), T,
+                           static_cast<const int32_t*>(d_hist.p), 0, 0,
+                           static_cast<__nv_bfloat16*>(d_E_dev.p), nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint16_t> host_bits(ref_bits.size()), dev_bits(ref_bits.size());
+        CUDA_CHECK(cudaMemcpy(host_bits.data(), d_E_host.p, d_E_host.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(dev_bits.data(), d_E_dev.p, d_E_dev.bytes, cudaMemcpyDeviceToHost));
+        require(ref_bits == host_bits, "ple_gather_dequant (host history) not bit-exact");
+        require(ref_bits == dev_bits, "ple_gather_dequant (device history) not bit-exact");
+    }
+
+    // 2) Tree-MTP ple_gather_dequant_tree (branching tree with EOS + linear active==0 fallback).
+    {
+        // Branching tree over T=7 nodes:
+        //   0 (root) -> 1 -> 2 (EOS) -> 3
+        //                 -> 4 -> 5
+        //            -> 6
+        const std::int8_t par[7] = {-1, 0, 1, 2, 1, 4, 0};
+        const TreeSpecDev h_tree = make_tree_spec_host(par, T, /*active=*/true);
+        const TreeSpecDev h_lin  = make_tree_spec_host(par, T, /*active=*/false);
+
+        std::vector<uint64_t> tree_ids(std::size_t(T) * io::kNgramHeads);
+        io::ngram_row_ids_tree(p, h_toks.data(), par, T, hist, tree_ids.data());
+        const auto tree_ref = gather_ref(tree_ids, T);
+
+        std::vector<uint64_t> lin_ids(std::size_t(T) * io::kNgramHeads);
+        io::ngram_row_ids(p, h_toks.data(), T, hist, lin_ids.data());
+        const auto lin_ref = gather_ref(lin_ids, T);
+
+        DeviceBuffer d_tree(sizeof(TreeSpecDev));
+        DeviceBuffer d_E_tree(std::size_t(T) * dims::kHidden * sizeof(__nv_bfloat16));
+        CUDA_CHECK(cudaMemcpy(d_tree.p, &h_tree, sizeof(TreeSpecDev), cudaMemcpyHostToDevice));
+        ple_gather_dequant_tree(dt, static_cast<const int32_t*>(d_toks.p),
+                                static_cast<const TreeSpecDev*>(d_tree.p), T,
+                                static_cast<const int32_t*>(d_hist.p), 0, 0,
+                                static_cast<__nv_bfloat16*>(d_E_tree.p), nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> got_tree(tree_ref.size());
+        CUDA_CHECK(cudaMemcpy(got_tree.data(), d_E_tree.p, d_E_tree.bytes, cudaMemcpyDeviceToHost));
+        require(tree_ref == got_tree, "ple_gather_dequant_tree (active=1) not bit-exact");
+
+        CUDA_CHECK(cudaMemcpy(d_tree.p, &h_lin, sizeof(TreeSpecDev), cudaMemcpyHostToDevice));
+        ple_gather_dequant_tree(dt, static_cast<const int32_t*>(d_toks.p),
+                                static_cast<const TreeSpecDev*>(d_tree.p), T,
+                                static_cast<const int32_t*>(d_hist.p), 0, 0,
+                                static_cast<__nv_bfloat16*>(d_E_tree.p), nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> got_lin(lin_ref.size());
+        CUDA_CHECK(cudaMemcpy(got_lin.data(), d_E_tree.p, d_E_tree.bytes, cudaMemcpyDeviceToHost));
+        require(lin_ref == got_lin, "ple_gather_dequant_tree (active=0 fallback) not bit-exact");
+    }
+
+    // 3) BatchedDecode ple_gather_dequant_batched (4 independent slots with distinct histories).
+    {
+        constexpr int B                   = 4;
+        const std::int32_t b_toks[B]      = {101, 202, p.eos, 404};
+        const std::int32_t b_prev1[B]     = {11, p.eos, 33, 44};
+        const std::int32_t b_prev2[B]     = {111, 222, 333, p.eos};
+        std::vector<uint64_t> b_ids(std::size_t(B) * io::kNgramHeads);
+        for (int b = 0; b < B; ++b) {
+            io::ngram_row_ids(p, &b_toks[b], 1, io::NgramHistory{b_prev1[b], b_prev2[b]},
+                              b_ids.data() + std::size_t(b) * io::kNgramHeads);
+        }
+        const auto b_ref = gather_ref(b_ids, B);
+
+        DeviceBuffer d_btoks(sizeof(b_toks));
+        DeviceBuffer d_bp1(sizeof(b_prev1));
+        DeviceBuffer d_bp2(sizeof(b_prev2));
+        DeviceBuffer d_E_b(std::size_t(B) * dims::kHidden * sizeof(__nv_bfloat16));
+        CUDA_CHECK(cudaMemcpy(d_btoks.p, b_toks, sizeof(b_toks), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bp1.p, b_prev1, sizeof(b_prev1), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bp2.p, b_prev2, sizeof(b_prev2), cudaMemcpyHostToDevice));
+        ple_gather_dequant_batched(dt, static_cast<const int32_t*>(d_btoks.p), B,
+                                   static_cast<const int32_t*>(d_bp1.p),
+                                   static_cast<const int32_t*>(d_bp2.p),
+                                   static_cast<__nv_bfloat16*>(d_E_b.p), nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> got_b(b_ref.size());
+        CUDA_CHECK(cudaMemcpy(got_b.data(), d_E_b.p, d_E_b.bytes, cudaMemcpyDeviceToHost));
+        require(b_ref == got_b, "ple_gather_dequant_batched not bit-exact");
+    }
+
+    std::cout << "  ple_gather_dequant (linear + tree + batched VRAM) bit-exact ok\n";
 }
 
 void test_gr_norm_down_equivalence() {
@@ -874,6 +1036,7 @@ int main() {
     std::cout << "[test_ple_and_kernels]\n";
     test_ngram_hashing();
     test_ple_dequant();
+    test_ple_gather_dequant_device();
     test_gr_norm_down_equivalence();
     test_fp8_reg_mma_epilogues();
     test_bf16_reg_mma_epilogues();

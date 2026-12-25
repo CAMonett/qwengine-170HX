@@ -9,6 +9,7 @@
 #include "io/ple_store.h"
 #include "kernels/comm/p2p_comm.h"
 #include "kernels/linear/linear.h"
+#include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
 #include "model/config.h"
 #include "model/dflash_weights.h"
@@ -153,6 +154,7 @@ public:
     }
     [[nodiscard]] io::PleStore& ple_store() noexcept { return *ple_store_; }
     [[nodiscard]] const io::PleStore& ple_store() const noexcept { return *ple_store_; }
+    [[nodiscard]] bool ple_in_vram() const noexcept { return ple_device_table_[0].data != nullptr; }
     [[nodiscard]] uint8_t* ple_staging_host() const noexcept {
         return static_cast<uint8_t*>(ple_buf_.data());
     }
@@ -261,6 +263,8 @@ private:
     std::array<std::unique_ptr<ModelState>, 2> state_{};
     std::array<std::unique_ptr<WorkspaceBuffer>, 2> workspace_{};
     std::array<std::unique_ptr<kernels::CublasLtContext>, 2> cublas_{};
+    std::array<DeviceBuffer, 2> ple_vram_{};
+    std::array<kernels::PleDeviceTable, 2> ple_device_table_{};
     MappedHostBuffer ple_buf_;
     std::unique_ptr<PinnedHostBuffer> input_staging_;
     std::array<std::unique_ptr<Forward>, 2> forward_{};
