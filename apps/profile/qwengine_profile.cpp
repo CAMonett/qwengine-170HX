@@ -73,7 +73,11 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
     for (int32_t i = 0; i < T; ++i) h_pos[i] = rt.position() + i;
     CUDA_CHECK(cudaMemcpy(ws.tokens, h_toks.data(), sizeof(int32_t) * T, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(ws.positions, h_pos.data(), sizeof(int32_t) * T, cudaMemcpyHostToDevice));
-    rt.ple_store().gather_tokens(h_toks.data(), T, rt.ngram_history(), rt.ple_staging_host());
+    if (!rt.ple_in_vram()) {
+        // Host-mmap PLE: gather T * kPleRowBytes FP8 rows into pinned staging before launch.
+        // VRAM-resident PLE gathers device-side inside the 02_ple_L1 stage below.
+        rt.ple_store().gather_tokens(h_toks.data(), T, rt.ngram_history(), rt.ple_staging_host());
+    }
 
     StepIo io;
     io.T         = T;
@@ -122,7 +126,14 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
             if (l == dims::kPleLayer) {
                 us["02_ple_L1"] += timer.measure_us(s, [&] {
                     const PleWeights& pw = wts.ple();
-                    k::ple_dequant(rt.ple_staging_device(), T, rt.ple_store().weight_scale(), ws.E, s);
+                    if (rt.ple_in_vram()) {
+                        // Mirror Forward::ple(): device-table gather+dequant (null history
+                        // falls back to scalar prev1/prev2 inside the kernel).
+                        k::ple_gather_dequant(fwd.context().ple_device_table, io.tokens, io.T,
+                                              nullptr, 0, 0, ws.E, s);
+                    } else {
+                        k::ple_dequant(rt.ple_staging_device(), T, rt.ple_store().weight_scale(), ws.E, s);
+                    }
                     dense_fp8(ws.E, pw.key, k::linear_store_bf16(ws.K));
                     dense_fp8(ws.E, pw.value, k::linear_store_bf16(ws.V));
                     const k::PleMixWeights mw{pw.norm_key.data, pw.norm_query.data, pw.norm_conv.data, pw.conv.data};
