@@ -796,9 +796,150 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         bytes_read += expect_bytes;
     }
 
-    // 3. Load 40 main layers' routed experts (NVFP4 or compressed-tensors INT4/INT5,
-    //    sharding intermediate dimension by `tp` across ranks).
-    {
+    // Helper: load one layer's 256 per-expert block-128 FP8-E4M3 weights (weight + weight_scale_inv)
+    // and quantize them on GPU to NVFP4 (supports TP1 and TP2; used for both main layers of FP8
+    // checkpoints and FP8 MTP layers).
+    auto quant_fp8_experts_layer = [&](const SafetensorsModel& src_model,
+                                       const std::string& layer_pfx, int layer_tp, int layer_rank,
+                                       const ExpertLayerLayout& layout, std::uint8_t* d_layer) {
+        if (d_stage.p == nullptr) d_stage = DeviceBuffer(kStageElems * sizeof(__nv_bfloat16));
+        const int nthreads = std::clamp(options.read_threads, 1, 16);
+        auto quant_proj = [&](const char* proj, std::int32_t full_n, std::int32_t full_k,
+                              bool shard_rows, std::int32_t dst_stride, std::int32_t dst_off,
+                              std::uint8_t* dst_codes, std::uint8_t* dst_scales,
+                              float* dst_factors) {
+            constexpr int kBatch               = 64;
+            const std::int32_t n               = shard_rows ? full_n / layer_tp : full_n;
+            const std::int32_t k               = shard_rows ? full_k : full_k / layer_tp;
+            const std::uint64_t full_code_exp  = std::uint64_t(full_n) * std::uint64_t(full_k);
+            const std::uint64_t loc_code_exp   = std::uint64_t(n) * std::uint64_t(k);
+            const std::uint64_t full_sn        = std::uint64_t(full_n / 128);
+            const std::uint64_t full_sk        = std::uint64_t(full_k / 128);
+            const std::uint64_t loc_sn         = std::uint64_t(n / 128);
+            const std::uint64_t loc_sk         = std::uint64_t(k / 128);
+            const std::uint64_t full_scale_exp = full_sn * full_sk * sizeof(float);
+            const std::uint64_t loc_scale_exp  = loc_sn * loc_sk * sizeof(float);
+            const std::uint64_t dst_n          = std::uint64_t(n) * std::uint64_t(dst_stride);
+            const std::uint64_t dst_code_exp   = dst_n * std::uint64_t(k / 2);
+            const std::uint64_t dst_scale_exp  = dst_n * std::uint64_t(k / 16);
+            auto* h_base                       = static_cast<std::uint8_t*>(h_stage.data());
+            auto* d_base_stg                   = static_cast<std::uint8_t*>(d_stage.p);
+
+            for (int e0 = 0; e0 < kExperts; e0 += kBatch) {
+                const int cnt                 = std::min(kBatch, kExperts - e0);
+                const std::uint64_t codes_nb  = std::uint64_t(cnt) * loc_code_exp;
+                const std::uint64_t scale_off = align_up_u64(codes_nb);
+                const std::uint64_t total_nb  = scale_off + std::uint64_t(cnt) * loc_scale_exp;
+
+                std::atomic<int> next_i{0};
+                std::atomic<std::uint64_t> batch_read{0};
+                std::exception_ptr err;
+                std::mutex err_mu;
+                auto worker = [&] {
+                    std::vector<std::uint8_t> tmp_c(
+                        layer_tp > 1 && !shard_rows ? full_code_exp : 0);
+                    std::vector<float> tmp_s(
+                        layer_tp > 1 && !shard_rows ? full_sn * full_sk : 0);
+                    std::uint64_t local_bytes = 0;
+                    try {
+                        while (true) {
+                            const int i = next_i.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= cnt) break;
+                            const std::string pfx =
+                                layer_pfx + std::to_string(e0 + i) + "." + proj + ".";
+                            const auto wref = src_model.at(pfx + "weight");
+                            if (wref->dtype != "F8_E4M3" || wref->bytes != full_code_exp) {
+                                throw std::runtime_error("weights: unexpected FP8 expert tensor " +
+                                                         pfx + "weight");
+                            }
+                            const auto sref = src_model.at(pfx + "weight_scale_inv");
+                            if (sref->dtype != "F32" || sref->bytes != full_scale_exp) {
+                                throw std::runtime_error("weights: unexpected FP8 expert scale " +
+                                                         pfx + "weight_scale_inv");
+                            }
+                            std::uint8_t* cdst = h_base + std::uint64_t(i) * loc_code_exp;
+                            auto* sdst         = reinterpret_cast<float*>(
+                                h_base + scale_off + std::uint64_t(i) * loc_scale_exp);
+                            if (layer_tp == 1) {
+                                wref.file->read(*wref.tensor, cdst);
+                                sref.file->read(*sref.tensor, sdst);
+                                local_bytes += wref->bytes + sref->bytes;
+                            } else if (shard_rows) {
+                                wref.file->read_range(
+                                    wref->offset + std::uint64_t(layer_rank) * loc_code_exp,
+                                    loc_code_exp, cdst);
+                                sref.file->read_range(
+                                    sref->offset + std::uint64_t(layer_rank) * loc_scale_exp,
+                                    loc_scale_exp, sdst);
+                                local_bytes += loc_code_exp + loc_scale_exp;
+                            } else {
+                                wref.file->read(*wref.tensor, tmp_c.data());
+                                sref.file->read(*sref.tensor, tmp_s.data());
+                                local_bytes += wref->bytes + sref->bytes;
+                                for (std::int32_t r = 0; r < full_n; ++r) {
+                                    std::memcpy(cdst + std::uint64_t(r) * std::uint64_t(k),
+                                                tmp_c.data() +
+                                                    std::uint64_t(r) * std::uint64_t(full_k) +
+                                                    std::uint64_t(layer_rank) * std::uint64_t(k),
+                                                std::size_t(k));
+                                }
+                                for (std::uint64_t sr = 0; sr < full_sn; ++sr) {
+                                    std::memcpy(sdst + sr * loc_sk,
+                                                tmp_s.data() + sr * full_sk +
+                                                    std::uint64_t(layer_rank) * loc_sk,
+                                                loc_sk * sizeof(float));
+                                }
+                            }
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!err) err = std::current_exception();
+                    }
+                    batch_read.fetch_add(local_bytes, std::memory_order_relaxed);
+                };
+                std::vector<std::thread> pool;
+                pool.reserve(std::size_t(nthreads));
+                for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
+                for (auto& th : pool) th.join();
+                if (err) std::rethrow_exception(err);
+
+                CUDA_CHECK(cudaMemcpyAsync(d_base_stg, h_base, total_nb, cudaMemcpyHostToDevice,
+                                           stream));
+                kernels::quantize_fp8_block128_to_nvfp4_experts(
+                    d_base_stg, reinterpret_cast<const float*>(d_base_stg + scale_off), cnt, n, k,
+                    dst_stride, dst_off, dst_codes + std::uint64_t(e0) * dst_code_exp,
+                    dst_scales + std::uint64_t(e0) * dst_scale_exp, dst_factors + e0, stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                bytes_read += batch_read.load();
+                h2d_bytes += total_nb;
+            }
+        };
+        quant_proj("gate_proj", kExpertInter, kHidden, /*shard_rows=*/true, 2, 0,
+                   d_layer + layout.off_w13_codes, d_layer + layout.off_w13_scales,
+                   reinterpret_cast<float*>(d_layer + layout.off_w13_gate_f));
+        quant_proj("up_proj", kExpertInter, kHidden, /*shard_rows=*/true, 2, 1,
+                   d_layer + layout.off_w13_codes, d_layer + layout.off_w13_scales,
+                   reinterpret_cast<float*>(d_layer + layout.off_w13_up_f));
+        quant_proj("down_proj", kHidden, kExpertInter, /*shard_rows=*/false, 1, 0,
+                   d_layer + layout.off_w2_codes, d_layer + layout.off_w2_scales,
+                   reinterpret_cast<float*>(d_layer + layout.off_w2_f));
+    };
+
+    // 3. Load 40 main layers' routed experts (block-128 FP8-E4M3 quantized on GPU to NVFP4,
+    //    native NVFP4, or compressed-tensors INT4/INT5, sharding intermediate dimension by `tp`).
+    const bool main_fp8_experts =
+        !has_int_layers &&
+        exp_model.contains(hfp + "layers.0.mlp.experts.0.gate_proj.weight_scale_inv");
+    if (main_fp8_experts) {
+        auto* d_exps = static_cast<std::uint8_t*>(w.experts_.p);
+        for (int l = 0; l < kLayers; ++l) {
+            std::uint8_t* d_layer = d_exps + layer_off[std::size_t(l)];
+            quant_fp8_experts_layer(exp_model, hfp + "layers." + std::to_string(l) + ".mlp.experts.",
+                                    tp, rank, EL, d_layer);
+            w.layers_[std::size_t(l)].experts =
+                kernels::ExpertWeights::from_nvfp4(bind_experts(d_layer, EL));
+        }
+    } else {
         std::optional<PinnedHostBuffer> layer_host;
         if (has_nvfp4_layers) layer_host.emplace(EL.total);
         auto* h_layer = layer_host ? static_cast<std::uint8_t*>(layer_host->data()) : nullptr;
@@ -1134,124 +1275,8 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 }
             }
         } else if (model.contains("mtp.layers.0.mlp.experts.0.gate_proj.weight")) {
-            const int nthreads = std::clamp(options.read_threads, 1, 16);
-            auto quant_mtp_fp8 = [&](const char* proj, std::int32_t full_n, std::int32_t full_k,
-                                     bool shard_rows, std::int32_t dst_stride, std::int32_t dst_off,
-                                     std::uint8_t* dst_codes, std::uint8_t* dst_scales,
-                                     float* dst_factors) {
-                constexpr int kBatch              = 64;
-                const std::int32_t n              = shard_rows ? full_n / mtp_tp : full_n;
-                const std::int32_t k              = shard_rows ? full_k : full_k / mtp_tp;
-                const std::uint64_t full_code_exp = std::uint64_t(full_n) * std::uint64_t(full_k);
-                const std::uint64_t loc_code_exp  = std::uint64_t(n) * std::uint64_t(k);
-                const std::uint64_t full_sn       = std::uint64_t(full_n / 128);
-                const std::uint64_t full_sk       = std::uint64_t(full_k / 128);
-                const std::uint64_t loc_sn        = std::uint64_t(n / 128);
-                const std::uint64_t loc_sk        = std::uint64_t(k / 128);
-                const std::uint64_t full_scale_exp = full_sn * full_sk * sizeof(float);
-                const std::uint64_t loc_scale_exp  = loc_sn * loc_sk * sizeof(float);
-                const std::uint64_t dst_n         = std::uint64_t(n) * std::uint64_t(dst_stride);
-                const std::uint64_t dst_code_exp  = dst_n * std::uint64_t(k / 2);
-                const std::uint64_t dst_scale_exp = dst_n * std::uint64_t(k / 16);
-                auto* h_base                      = static_cast<std::uint8_t*>(h_stage.data());
-                auto* d_base_stg                  = static_cast<std::uint8_t*>(d_stage.p);
-
-                for (int e0 = 0; e0 < kExperts; e0 += kBatch) {
-                    const int cnt                 = std::min(kBatch, kExperts - e0);
-                    const std::uint64_t codes_nb  = std::uint64_t(cnt) * loc_code_exp;
-                    const std::uint64_t scale_off = align_up_u64(codes_nb);
-                    const std::uint64_t total_nb  = scale_off + std::uint64_t(cnt) * loc_scale_exp;
-
-                    std::atomic<int> next_i{0};
-                    std::atomic<std::uint64_t> batch_read{0};
-                    std::exception_ptr err;
-                    std::mutex err_mu;
-                    auto worker = [&] {
-                        std::vector<std::uint8_t> tmp_c(mtp_tp > 1 && !shard_rows ? full_code_exp : 0);
-                        std::vector<float> tmp_s(mtp_tp > 1 && !shard_rows ? full_sn * full_sk : 0);
-                        std::uint64_t local_bytes = 0;
-                        try {
-                            while (true) {
-                                const int i = next_i.fetch_add(1, std::memory_order_relaxed);
-                                if (i >= cnt) break;
-                                const std::string pfx = "mtp.layers.0.mlp.experts." +
-                                                        std::to_string(e0 + i) + "." + proj + ".";
-                                const auto wref = model.at(pfx + "weight");
-                                if (wref->dtype != "F8_E4M3" || wref->bytes != full_code_exp) {
-                                    throw std::runtime_error("weights: unexpected MTP FP8 tensor " +
-                                                             pfx + "weight");
-                                }
-                                const auto sref = model.at(pfx + "weight_scale_inv");
-                                if (sref->dtype != "F32" || sref->bytes != full_scale_exp) {
-                                    throw std::runtime_error("weights: unexpected MTP FP8 scale " +
-                                                             pfx + "weight_scale_inv");
-                                }
-                                std::uint8_t* cdst = h_base + std::uint64_t(i) * loc_code_exp;
-                                auto* sdst         = reinterpret_cast<float*>(
-                                    h_base + scale_off + std::uint64_t(i) * loc_scale_exp);
-                                if (mtp_tp == 1) {
-                                    wref.file->read(*wref.tensor, cdst);
-                                    sref.file->read(*sref.tensor, sdst);
-                                    local_bytes += wref->bytes + sref->bytes;
-                                } else if (shard_rows) {
-                                    wref.file->read_range(
-                                        wref->offset + std::uint64_t(mtp_rank) * loc_code_exp,
-                                        loc_code_exp, cdst);
-                                    sref.file->read_range(
-                                        sref->offset + std::uint64_t(mtp_rank) * loc_scale_exp,
-                                        loc_scale_exp, sdst);
-                                    local_bytes += loc_code_exp + loc_scale_exp;
-                                } else {
-                                    wref.file->read(*wref.tensor, tmp_c.data());
-                                    sref.file->read(*sref.tensor, tmp_s.data());
-                                    local_bytes += wref->bytes + sref->bytes;
-                                    for (std::int32_t r = 0; r < full_n; ++r) {
-                                        std::memcpy(cdst + std::uint64_t(r) * std::uint64_t(k),
-                                                    tmp_c.data() +
-                                                        std::uint64_t(r) * std::uint64_t(full_k) +
-                                                        std::uint64_t(mtp_rank) * std::uint64_t(k),
-                                                    std::size_t(k));
-                                    }
-                                    for (std::uint64_t sr = 0; sr < full_sn; ++sr) {
-                                        std::memcpy(sdst + sr * loc_sk,
-                                                    tmp_s.data() + sr * full_sk +
-                                                        std::uint64_t(mtp_rank) * loc_sk,
-                                                    loc_sk * sizeof(float));
-                                    }
-                                }
-                            }
-                        } catch (...) {
-                            std::lock_guard<std::mutex> lk(err_mu);
-                            if (!err) err = std::current_exception();
-                        }
-                        batch_read.fetch_add(local_bytes, std::memory_order_relaxed);
-                    };
-                    std::vector<std::thread> pool;
-                    pool.reserve(std::size_t(nthreads));
-                    for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
-                    for (auto& th : pool) th.join();
-                    if (err) std::rethrow_exception(err);
-
-                    CUDA_CHECK(cudaMemcpyAsync(d_base_stg, h_base, total_nb, cudaMemcpyHostToDevice,
-                                               stream));
-                    kernels::quantize_fp8_block128_to_nvfp4_experts(
-                        d_base_stg, reinterpret_cast<const float*>(d_base_stg + scale_off), cnt, n,
-                        k, dst_stride, dst_off, dst_codes + std::uint64_t(e0) * dst_code_exp,
-                        dst_scales + std::uint64_t(e0) * dst_scale_exp, dst_factors + e0, stream);
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
-                    bytes_read += batch_read.load();
-                    h2d_bytes += total_nb;
-                }
-            };
-            quant_mtp_fp8("gate_proj", kExpertInter, kHidden, /*shard_rows=*/true, 2, 0,
-                          d_mtp + MEL.off_w13_codes, d_mtp + MEL.off_w13_scales,
-                          reinterpret_cast<float*>(d_mtp + MEL.off_w13_gate_f));
-            quant_mtp_fp8("up_proj", kExpertInter, kHidden, /*shard_rows=*/true, 2, 1,
-                          d_mtp + MEL.off_w13_codes, d_mtp + MEL.off_w13_scales,
-                          reinterpret_cast<float*>(d_mtp + MEL.off_w13_up_f));
-            quant_mtp_fp8("down_proj", kHidden, kExpertInter, /*shard_rows=*/false, 1, 0,
-                          d_mtp + MEL.off_w2_codes, d_mtp + MEL.off_w2_scales,
-                          reinterpret_cast<float*>(d_mtp + MEL.off_w2_f));
+            quant_fp8_experts_layer(model, "mtp.layers.0.mlp.experts.", mtp_tp, mtp_rank, MEL,
+                                    d_mtp);
         } else {
             throw std::runtime_error(
                 "weights: unsupported MTP expert layout (expected fused BF16 or per-expert FP8)");
